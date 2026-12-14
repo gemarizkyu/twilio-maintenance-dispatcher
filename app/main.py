@@ -18,9 +18,11 @@ Google Gemini. Flow per call:
 Run locally: ``python -m app.main`` (reads .env, default port 8080).
 """
 
+import asyncio
 import json
 import logging
 import os
+import time
 from xml.sax.saxutils import escape as xml_escape
 
 import uvicorn
@@ -36,8 +38,16 @@ log = logging.getLogger("dispatcher")
 
 app = FastAPI(title="Twilio Maintenance Dispatcher")
 
-# call_sid -> Gemini chat session (created lazily per call).
+# call_sid -> per-call state: {"chat", "interrupt_note", "failures"}.
+# Created lazily per call, dropped when the WebSocket closes.
 sessions: dict = {}
+
+# Give up on the model after this many consecutive failures and
+# escalate to a human instead of looping apologies at the caller.
+MAX_CONSECUTIVE_FAILURES = 2
+# A caller on a phone line will not wait longer than this for the
+# first spoken token; past it we apologise and offer a human.
+FIRST_TOKEN_TIMEOUT_SECONDS = 15.0
 
 
 # ---------------------------------------------------------------------------
@@ -78,6 +88,11 @@ def build_chat_session(client, call_sid: str):
         model=config.GEMINI_MODEL,
         config=types.GenerateContentConfig(
             system_instruction=prompts.SYSTEM_PROMPT,
+            # Spoken replies are capped at two short sentences by the
+            # system prompt; a small output budget and low temperature
+            # keep first-token latency and wording predictable.
+            max_output_tokens=160,
+            temperature=0.4,
             tools=[types.Tool(function_declarations=declarations)],
             automatic_function_calling=types.AutomaticFunctionCallingConfig(
                 disable=True
@@ -86,17 +101,39 @@ def build_chat_session(client, call_sid: str):
     )
 
 
-def _chat_reply(chat, user_text: str, call_sid: str) -> str:
-    """Send one caller utterance to Gemini and return speakable text.
+def _chunk_text(chunk) -> str:
+    try:
+        return chunk.text or ""
+    except (ValueError, AttributeError):
+        # No text part (e.g. a function-call-only chunk).
+        return ""
 
-    Tool calls are executed locally in a loop (max 5 rounds) and their
-    results are fed back to the model until it answers with plain text.
+
+def _produce_reply(chat, user_text: str, call_sid: str, emit) -> str:
+    """Stream one Gemini reply, calling ``emit(token)`` per text chunk.
+
+    Runs in a worker thread: the google-genai chat API is synchronous,
+    and blocking the event loop would stall every other call on this
+    server. Tool calls are executed locally in a loop (max 5 rounds)
+    and their results fed back until the model answers with plain
+    text. Returns the full reply text (for logging).
     """
     from google.genai import types
 
-    response = chat.send_message(user_text)
+    message = user_text
+    spoken = []
     for _ in range(5):
-        calls = list(getattr(response, "function_calls", None) or [])
+        calls = []
+        if hasattr(chat, "send_message_stream"):
+            stream = chat.send_message_stream(message)
+        else:  # pragma: no cover - very old SDKs / simple fakes
+            stream = [chat.send_message(message)]
+        for chunk in stream:
+            calls.extend(getattr(chunk, "function_calls", None) or [])
+            token = _chunk_text(chunk)
+            if token:
+                spoken.append(token)
+                emit(token)
         if not calls:
             break
         parts = []
@@ -110,12 +147,58 @@ def _chat_reply(chat, user_text: str, call_sid: str) -> str:
                     name=call.name, response={"result": result}
                 )
             )
-        response = chat.send_message(parts)
+        message = parts
+    return "".join(spoken).strip()
+
+
+async def _stream_reply(chat, user_text: str, call_sid: str, send_token):
+    """Stream a reply to Conversation Relay token by token.
+
+    ``send_token(text)`` is awaited for every chunk so TTS can start
+    on the first words instead of waiting for the full answer — the
+    single biggest latency win on a phone call. Raises on model
+    failure or first-token timeout; the caller handles the apology.
+    """
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue = asyncio.Queue()
+
+    def emit(token: str) -> None:
+        loop.call_soon_threadsafe(queue.put_nowait, token)
+
+    started = time.monotonic()
+
+    def run_producer() -> str:
+        try:
+            return _produce_reply(chat, user_text, call_sid, emit)
+        finally:
+            # Sentinel: wakes the consumer even on empty replies and
+            # producer errors, so it can never wait forever.
+            loop.call_soon_threadsafe(queue.put_nowait, None)
+
+    producer = asyncio.ensure_future(asyncio.to_thread(run_producer))
+    first = True
     try:
-        return (response.text or "").strip()
-    except ValueError:
-        # No text part (e.g. function-call-only response).
-        return ""
+        while True:
+            timeout = FIRST_TOKEN_TIMEOUT_SECONDS if first else None
+            try:
+                token = await asyncio.wait_for(queue.get(), timeout)
+            except asyncio.TimeoutError:
+                producer.cancel()
+                raise TimeoutError("Gemini first token timed out")
+            if token is None:
+                break
+            if first:
+                log.info(
+                    "First token for %s after %.0f ms",
+                    call_sid,
+                    (time.monotonic() - started) * 1000,
+                )
+                first = False
+            await send_token(token)
+        return producer.result()  # re-raises producer errors
+    finally:
+        if not producer.done():
+            producer.cancel()
 
 
 # ---------------------------------------------------------------------------
@@ -210,15 +293,18 @@ async def websocket_endpoint(websocket: WebSocket):
             if msg_type == "setup":
                 call_sid = message.get("callSid")
                 log.info("Setup for call: %s", call_sid)
+                chat = None
                 client = _gemini_client()
-                if client is None:
-                    sessions[call_sid] = None
-                else:
+                if client is not None:
                     try:
-                        sessions[call_sid] = build_chat_session(client, call_sid)
+                        chat = build_chat_session(client, call_sid)
                     except Exception:
                         log.exception("Failed to create chat session")
-                        sessions[call_sid] = None
+                sessions[call_sid] = {
+                    "chat": chat,
+                    "interrupt_note": "",
+                    "failures": 0,
+                }
 
             elif msg_type == "prompt":
                 if not call_sid:
@@ -228,27 +314,104 @@ async def websocket_endpoint(websocket: WebSocket):
                 if not user_text:
                     continue
                 log.info("Caller (%s): %s", call_sid, user_text)
-                chat = sessions.get(call_sid)
+                state = sessions.setdefault(
+                    call_sid,
+                    {"chat": None, "interrupt_note": "", "failures": 0},
+                )
+
+                async def send_token(token: str) -> None:
+                    await websocket.send_text(
+                        json.dumps(
+                            {
+                                "type": "text",
+                                "token": token,
+                                "last": False,
+                                "interruptible": True,
+                            }
+                        )
+                    )
+
+                async def finish(reply: str) -> None:
+                    await websocket.send_text(
+                        json.dumps(
+                            {"type": "text", "token": reply, "last": True}
+                        )
+                    )
+                    log.info("Agent (%s): %s", call_sid, reply)
+
+                chat = state["chat"]
                 if chat is None:
-                    reply = FALLBACK_NO_KEY
-                else:
-                    try:
-                        reply = _chat_reply(chat, user_text, call_sid)
-                    except Exception:
-                        log.exception("Gemini call failed")
+                    await finish(FALLBACK_NO_KEY)
+                    continue
+                # If the caller barged in on our last reply, tell the
+                # model what was actually heard so it does not repeat
+                # the part that was cut off.
+                prompt_text = user_text
+                if state["interrupt_note"]:
+                    prompt_text = (
+                        "[Catatan sistem: penelpon memotong jawaban "
+                        "sebelumnya. Yang sempat terdengar hanya: "
+                        f'"{state["interrupt_note"]}". Jangan ulangi '
+                        "bagian itu, lanjutkan dari maksud penelpon.]\n"
+                        + user_text
+                    )
+                    state["interrupt_note"] = ""
+                try:
+                    reply = await _stream_reply(
+                        chat, prompt_text, call_sid, send_token
+                    )
+                    state["failures"] = 0
+                except Exception:
+                    log.exception("Gemini call failed")
+                    state["failures"] += 1
+                    if state["failures"] >= MAX_CONSECUTIVE_FAILURES:
+                        # Stop apologising in a loop: record an
+                        # escalation ticket and hand over to a human.
+                        reply = tools.escalate_to_human(
+                            "sistem AI gagal menjawab dua kali berturut-turut",
+                            call_sid=call_sid,
+                        )
+                    else:
                         reply = (
                             "Maaf, saya tidak menangkap laporan Anda. "
                             "Boleh diulangi sekali lagi?"
                         )
+                    await finish(reply)
+                    continue
                 if not reply:
                     reply = "Baik, silakan lanjutkan."
-                await websocket.send_text(
-                    json.dumps({"type": "text", "token": reply, "last": True})
-                )
-                log.info("Agent (%s): %s", call_sid, reply)
+                    await finish(reply)
+                else:
+                    # Tokens already streamed; close the talk cycle.
+                    await websocket.send_text(
+                        json.dumps(
+                            {"type": "text", "token": "", "last": True}
+                        )
+                    )
+                    log.info("Agent (%s): %s", call_sid, reply)
 
             elif msg_type == "interrupt":
-                log.info("Caller interrupted agent speech (%s).", call_sid)
+                # Barge-in: Conversation Relay already stopped TTS.
+                # Remember how much of our reply was heard so the
+                # next prompt can carry that context to the model.
+                heard = (message.get("utteranceUntilInterrupt") or "").strip()
+                log.info(
+                    "Caller interrupted agent speech (%s): %r",
+                    call_sid,
+                    heard,
+                )
+                state = sessions.get(call_sid)
+                if state is not None and heard:
+                    state["interrupt_note"] = heard
+
+            elif msg_type == "error":
+                # Conversation Relay rejected something we sent or hit
+                # a provider problem; log it, keep the call alive.
+                log.warning(
+                    "Conversation Relay error (%s): %s",
+                    call_sid,
+                    message.get("description") or message,
+                )
 
             elif msg_type == "dtmf":
                 log.info("DTMF %s (%s).", message.get("dtmf"), call_sid)

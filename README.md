@@ -32,9 +32,20 @@ Penelpon ──telepon──> Nomor Twilio ──webhook──> POST /twiml
 ```
 
 - **Twilio Conversation Relay** menangani speech-to-text, text-to-speech,
-  interupsi, dan turn-taking (biaya $0,07/menit).
+  interupsi, dan turn-taking (biaya $0,07/menit). Token jawaban
+  di-streaming begitu dihasilkan model, jadi suara mulai sebelum
+  jawaban selesai — latensi terasa jauh lebih kecil. Kalau penelpon
+  memotong (barge-in), bagian yang sempat terdengar diteruskan ke
+  model supaya agen tidak mengulang bagian yang terpotong.
 - **Google Gemini** (`gemini-3.5-flash-lite`, free tier via AI Studio)
-  menjalankan percakapan dan memanggil tool lokal.
+  menjalankan percakapan dan memanggil tool lokal. Argumen tool
+  divalidasi dulu; kegagalan model dua kali berturut-turut otomatis
+  dieskalasi ke petugas manusia, bukan loop permintaan maaf.
+
+Penjelasan lengkap selaras lima kriteria juri (implementasi teknis,
+desain, dampak, inovasi, presentasi): [ARCHITECTURE.md](ARCHITECTURE.md).
+Skrip video demo <3 menit dengan live call di 10–15 detik pertama:
+[DEMO_SCRIPT.md](DEMO_SCRIPT.md).
 - **Bahasa Indonesia (id-ID)** dipakai untuk STT dan TTS — didukung
   resmi oleh Conversation Relay. TTS default: Google (menyediakan suara
   id-ID); STT default: Deepgram (mendukung Bahasa Indonesia).
@@ -55,6 +66,8 @@ tests/
 Dockerfile       Image deploy
 fly.toml         Konfigurasi Fly.io (256 MB, region Singapore)
 DEPLOY.md        Langkah deploy + daftar yang masih butuh Gema
+ARCHITECTURE.md  Arsitektur + pemetaan 5 kriteria juri
+DEMO_SCRIPT.md   Skrip video demo <3 menit
 ```
 
 ## Menjalankan lokal

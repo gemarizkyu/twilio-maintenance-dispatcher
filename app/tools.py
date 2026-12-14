@@ -118,11 +118,45 @@ def escalate_to_human(reason: str, call_sid: str = "") -> str:
     )
 
 
+_REQUIRED_FIELDS = {
+    "create_maintenance_ticket": [
+        "machine",
+        "location",
+        "symptoms",
+        "since_when",
+        "urgency",
+    ],
+    "escalate_to_human": ["reason"],
+}
+
+_ALLOWED_FIELDS = {
+    "create_maintenance_ticket": _REQUIRED_FIELDS["create_maintenance_ticket"]
+    + ["reporter_name"],
+    "escalate_to_human": ["reason"],
+}
+
+
 def execute_tool(name: str, args: dict, call_sid: str = "") -> str:
-    """Dispatch a Gemini function call to its local implementation."""
-    args = dict(args or {})
+    """Dispatch a Gemini function call to its local implementation.
+
+    Model-supplied arguments are untrusted: unknown fields are dropped
+    and missing required fields return a speakable correction instead
+    of raising, so a malformed tool call never kills the phone call.
+    """
+    if name not in _REQUIRED_FIELDS:
+        return f"Tool {name} tidak dikenal."
+    args = {
+        key: str(value).strip()
+        for key, value in dict(args or {}).items()
+        if key in _ALLOWED_FIELDS[name] and value is not None
+    }
+    missing = [f for f in _REQUIRED_FIELDS[name] if not args.get(f)]
+    if missing:
+        return (
+            "Data laporan belum lengkap, yang kurang: "
+            + ", ".join(missing)
+            + ". Tanyakan dulu ke penelpon, jangan buat tiket dulu."
+        )
     if name == "create_maintenance_ticket":
         return create_maintenance_ticket(call_sid=call_sid, **args)
-    if name == "escalate_to_human":
-        return escalate_to_human(call_sid=call_sid, **args)
-    return f"Tool {name} tidak dikenal."
+    return escalate_to_human(call_sid=call_sid, **args)

@@ -33,10 +33,16 @@ class FakeResponse:
 
 class FakeChat:
     """Scripted chat: string prompts pop scripted replies; a list of
-    tool-result parts returns the closing confirmation."""
+    tool-result parts returns the closing confirmation.
+
+    ``send_message_stream`` yields the reply text in two chunks so the
+    token-streaming path is exercised exactly like production.
+    Every prompt seen is recorded in ``self.prompts``.
+    """
 
     def __init__(self, script, final_text=None):
         self._script = list(script)
+        self.prompts = []
         self._final_text = final_text or (
             "Baik, laporan sudah saya simpan. Nomor tiketnya "
             "M T 20261207 001. Laporan sudah diteruskan ke tim "
@@ -47,7 +53,18 @@ class FakeChat:
         if isinstance(message, list):
             # Tool results fed back -> final spoken confirmation.
             return FakeResponse(text=self._final_text)
+        self.prompts.append(message)
         return self._script.pop(0)
+
+    def send_message_stream(self, message):
+        response = self.send_message(message)
+        if response.function_calls:
+            yield response
+            return
+        text = response.text or ""
+        middle = len(text) // 2
+        yield FakeResponse(text=text[:middle])
+        yield FakeResponse(text=text[middle:])
 
 
 class FakeClient:
@@ -80,8 +97,17 @@ def client(monkeypatch, tmp_path):
 
 
 def _talk(ws, text):
+    """Send one caller utterance; collect streamed tokens until the
+    talk cycle closes (last=true) and return the joined reply."""
     ws.send_text(json.dumps({"type": "prompt", "voicePrompt": text}))
-    return json.loads(ws.receive_text())
+    tokens = []
+    while True:
+        message = json.loads(ws.receive_text())
+        assert message["type"] == "text"
+        tokens.append(message["token"])
+        if message["last"]:
+            break
+    return {"type": "text", "token": "".join(tokens), "last": True}
 
 
 # ---------------------------------------------------------------------------
@@ -203,3 +229,69 @@ def test_no_api_key_gets_spoken_fallback(client, monkeypatch):
         ws.send_text(json.dumps({"type": "setup", "callSid": "CA789"}))
         reply = _talk(ws, "Halo, mesin rusak")
         assert "perawatan" in reply["token"]
+
+
+def test_interrupt_context_reaches_model(client, monkeypatch):
+    """Barge-in: what the caller heard before interrupting must be
+    carried into the next prompt so the agent does not repeat it."""
+    chat = FakeChat(
+        [FakeResponse(text="Baik, langsung saya catat laporannya.")]
+    )
+    monkeypatch.setattr(main, "build_chat_session", lambda c, sid: chat)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CA999"}))
+        ws.send_text(
+            json.dumps(
+                {
+                    "type": "interrupt",
+                    "utteranceUntilInterrupt": "Mesin filler di line dua",
+                    "durationUntilInterruptMs": 460,
+                }
+            )
+        )
+        reply = _talk(ws, "Iya betul, lanjut saja")
+        assert "catat" in reply["token"]
+    assert "Mesin filler di line dua" in chat.prompts[0]
+    assert "memotong" in chat.prompts[0]
+    assert chat.prompts[0].endswith("Iya betul, lanjut saja")
+
+
+class ExplodingChat:
+    def send_message_stream(self, message):
+        raise RuntimeError("model unavailable")
+        yield  # pragma: no cover
+
+
+def test_repeated_model_failure_escalates(client, monkeypatch):
+    monkeypatch.setattr(
+        main, "build_chat_session", lambda c, sid: ExplodingChat()
+    )
+    with client.websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CA500"}))
+        first = _talk(ws, "Mesin rusak")
+        assert "diulangi" in first["token"]
+        second = _talk(ws, "Mesin filler rusak")
+        assert "petugas manusia" in second["token"]
+    tickets_path = os.path.join(config.REPORTS_DIR, "tickets.jsonl")
+    with open(tickets_path, encoding="utf-8") as f:
+        records = [json.loads(line) for line in f if line.strip()]
+    assert len(records) == 1
+    assert "eskalasi" in records[0]["machine"]
+
+
+def test_tool_validation_never_raises(client):
+    from app import tools
+
+    # Missing required fields -> speakable correction, no ticket.
+    result = tools.execute_tool(
+        "create_maintenance_ticket", {"machine": "filler"}, "CA1"
+    )
+    assert "belum lengkap" in result
+    # Unknown fields are dropped instead of crashing the call.
+    result = tools.execute_tool(
+        "escalate_to_human",
+        {"reason": "minta manusia", "bogus_field": "x"},
+        "CA1",
+    )
+    assert "petugas manusia" in result
+    assert "tidak dikenal" in tools.execute_tool("nope", {}, "CA1")
